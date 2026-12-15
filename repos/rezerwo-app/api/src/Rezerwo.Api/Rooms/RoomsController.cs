@@ -8,7 +8,7 @@ using Rezerwo.Finance.Weeks;
 namespace Rezerwo.Api.Rooms;
 
 [ApiController, Route("rooms")]
-public class RoomsController(Db db) : ControllerBase
+public class RoomsController(Db db, TimeProvider time) : ControllerBase
 {
     [HttpGet]
     public async Task<IEnumerable<Room>> List(
@@ -17,12 +17,15 @@ public class RoomsController(Db db) : ControllerBase
     )
     {
         await using var c = db.Open();
-        var rows = await c.QueryAsync<RoomRow>(
-            "SELECT id,office_id,name,capacity,hourly_rate_minor,equipment,is_active "
-                + "FROM rooms WHERE (@officeId IS NULL OR office_id=@officeId) AND is_active=1",
-            new { officeId }
-        );
-        return rows.Select(r => new
+        var rows = (
+            await c.QueryAsync<RoomRow>(
+                "SELECT r.id,r.office_id,r.name,r.capacity,r.hourly_rate_minor,r.equipment,"
+                    + "r.is_active,o.time_zone FROM rooms r JOIN offices o ON o.id=r.office_id "
+                    + "WHERE (@officeId IS NULL OR r.office_id=@officeId) AND r.is_active=1",
+                new { officeId }
+            )
+        )
+            .Select(r => new
             {
                 r,
                 Equipment = JsonSerializer.Deserialize<string[]>(r.equipment ?? "[]")
@@ -32,15 +35,60 @@ public class RoomsController(Db db) : ControllerBase
                 equipment is null
                 || r.Equipment.Contains(equipment, StringComparer.OrdinalIgnoreCase)
             )
-            .Select(r => new Room(
-                r.r.id,
-                r.r.office_id,
-                r.r.name,
-                r.r.capacity,
-                r.r.hourly_rate_minor,
-                r.Equipment.Length > 0 ? r.Equipment : null,
-                r.r.is_active != 0
-            ));
+            .ToList();
+        var now = time.GetUtcNow();
+        var counts = new Dictionary<int, int>();
+        foreach (var office in rows.Select(r => (r.r.office_id, r.r.time_zone)).Distinct())
+        {
+            var (start, end) = OfficeWeek(
+                now,
+                TimeZoneInfo.FindSystemTimeZoneById(office.time_zone)
+            );
+            var officeCounts = await c.QueryAsync<(int roomId, int count)>(
+                "SELECT b.room_id,COUNT(*) FROM bookings b JOIN rooms r ON r.id=b.room_id "
+                    + "WHERE r.office_id=@officeId AND b.status='confirmed' "
+                    + "AND b.starts_at_utc >= @start AND b.starts_at_utc < @end "
+                    + "GROUP BY b.room_id",
+                new
+                {
+                    officeId = office.office_id,
+                    start = start.UtcDateTime,
+                    end = end.UtcDateTime,
+                }
+            );
+            foreach (var (roomId, count) in officeCounts)
+                counts[roomId] = count;
+        }
+        return rows.Select(r => new Room(
+            r.r.id,
+            r.r.office_id,
+            r.r.name,
+            r.r.capacity,
+            r.r.hourly_rate_minor,
+            r.Equipment.Length > 0 ? r.Equipment : null,
+            r.r.is_active != 0,
+            counts.GetValueOrDefault(r.r.id)
+        ));
+    }
+
+    // Office week: from Monday 06:00 local office time (inclusive) to the next Monday 06:00
+    // (exclusive). Each bound is converted to UTC separately, so a week spanning a DST change
+    // lasts 167 or 169 hours.
+    public static (DateTimeOffset Start, DateTimeOffset End) OfficeWeek(
+        DateTimeOffset now,
+        TimeZoneInfo zone
+    )
+    {
+        var local = TimeZoneInfo.ConvertTime(now, zone).DateTime;
+        var daysSinceMonday = ((int)local.DayOfWeek + 6) % 7;
+        var startLocal = local.Date.AddDays(-daysSinceMonday).AddHours(6);
+        if (local < startLocal)
+            startLocal = startLocal.AddDays(-7);
+        var endLocal = startLocal.AddDays(7);
+        return (
+            new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(startLocal, zone)),
+            new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(endLocal, zone))
+        );
     }
 
     [HttpGet("{id:int}/availability")]
@@ -82,5 +130,6 @@ file sealed record RoomRow(
     int capacity,
     int hourly_rate_minor,
     string? equipment,
-    int is_active
+    int is_active,
+    string time_zone
 );
